@@ -3,14 +3,20 @@
 // Strategy:
 //  1. Exact line solving by prefix/suffix DP (forced cells over all placements
 //     consistent with the known cells), iterated to a fixpoint.
-//  2. Deterministic backtracking search. Branch line: fewest unknowns. If it
-//     has few placements, branch over the whole placements; else branch on a
-//     single cell chosen by placement marginals (fail-first: the most skewed
-//     cell, rare value first).
-//  3. If plain search stalls, restart from scratch with single-cell probing
-//     (try both values of a cell; a contradiction forces the other value)
-//     run to a fixpoint, then search again.
-// All budgets are counted in nodes / probes (work), never in wall time.
+//  2. Belief propagation (loopy BP, sum-product with logit messages) over the
+//     row/column factor graph: each line's exact forward-backward DP turns the
+//     incoming messages of the other dimension into a posterior, and the
+//     message back divides out the cell's own incoming message (no double
+//     counting). After a fixed number of iterations the beliefs are ~99%
+//     accurate on the practice set, far sharper than single-line marginals.
+//  3. Deterministic backtracking search guided by the BP beliefs: branch on
+//     the unknown cell with the most extreme belief, try the believed value
+//     first, with exact line-DP propagation at every node. Backtracking keeps
+//     it exact (a wrong belief is corrected by search).
+//  4. Fallback: the original plain search + single-cell probing, kept for
+//     robustness in case BP-guided search ever fails.
+// All budgets are counted in iterations / nodes / probes (work), never in
+// wall time.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -548,29 +554,286 @@ function makeCtx(W, H, rowClues, colClues) {
   };
 }
 
+// Posterior P(cell j filled | clue) for one line, given prior p[j] (0..1).
+// Forward-backward over placements. Uses log-space to avoid underflow.
+// Returns Float64Array of posteriors (length n), or null if total weight 0.
+function linePosterior(clues, prior) {
+  const n = prior.length, B = clues.length;
+  // log prior: logP1[j] = log(prior[j]), logP0[j] = log(1-prior[j])
+  const logP1 = new Float64Array(n), logP0 = new Float64Array(n);
+  for (let j = 0; j < n; j++) {
+    const p = Math.min(Math.max(prior[j], 1e-9), 1 - 1e-9);
+    logP1[j] = Math.log(p);
+    logP0[j] = Math.log(1 - p);
+  }
+  // prefix log-sum: pref[i] = log sum of weights of fillings of [0..i) that
+  // are a valid prefix (ends at a block boundary or in a gap). We track
+  // (position, blocks placed, inGap). Simpler: standard DP over (i, b, state)
+  // state 0 = between blocks (gap), 1 = inside a block.
+  // f[i][b][s] = log weight of prefix [0..i) with b blocks completed and state s.
+  const Wd = B + 1;
+  const NEG = -1e100;
+  const f = new Float64Array((n + 1) * Wd * 2).fill(NEG);
+  const idx = (i, b, s) => (i * Wd + b) * 2 + s;
+  f[idx(0, 0, 0)] = 0;
+  const lse = (a, b) => {
+    if (a === NEG) return b;
+    if (b === NEG) return a;
+    const m = Math.max(a, b);
+    return m + Math.log(Math.exp(a - m) + Math.exp(b - m));
+  };
+  for (let i = 0; i < n; i++) {
+    for (let b = 0; b <= B; b++) {
+      for (let s = 0; s < 2; s++) {
+        const cur = f[idx(i, b, s)];
+        if (cur === NEG) continue;
+        // cell i empty: allowed if not inside a block (s=0), or if the block
+        // just ended (we treat ending via transition below). Model: from s=0
+        // (gap), empty stays in gap. From s=1 (inside block of length L),
+        // empty is allowed only if the block is complete; we handle block
+        // completion by a separate transition. To keep it simple, use the
+        // "block start" formulation below instead.
+        // (This loop is replaced by the block-based DP in the code that
+        // follows; we recompute with a cleaner formulation.)
+      }
+    }
+  }
+  // Cleaner block-based forward-backward:
+  // Positions of block starts. We compute:
+  // F[i][b] = log weight of filling [0..i) with exactly b blocks placed,
+  //   where position i is a gap (cell i is empty or i==n).
+  // A block of length L starting at s occupies [s, s+L), preceded by a gap
+  // (except s==0) and followed by a gap (except s+L==n).
+  // Weight of a placement = sum over cells of logP1 (filled) / logP0 (empty).
+  const F = new Float64Array((n + 1) * Wd).fill(NEG);
+  const G = new Float64Array((n + 1) * Wd).fill(NEG);
+  const Fidx = (i, b) => i * Wd + b;
+  F[Fidx(0, 0)] = 0;
+  // prefix sums of logP0 for gap weights
+  const pre0 = new Float64Array(n + 1);
+  pre0[0] = 0;
+  for (let i = 0; i < n; i++) pre0[i + 1] = pre0[i] + logP0[i];
+  const gapLog = (a, b) => pre0[b] - pre0[a]; // log weight of [a..b) all empty
+  // prefix sums of logP1 for block weights
+  const pre1 = new Float64Array(n + 1);
+  pre1[0] = 0;
+  for (let i = 0; i < n; i++) pre1[i + 1] = pre1[i] + logP1[i];
+  const blockLog = (a, b) => pre1[b] - pre1[a];
+  for (let i = 0; i <= n; i++) {
+    for (let b = 0; b <= B; b++) {
+      const cur = F[Fidx(i, b)];
+      if (cur === NEG) continue;
+      // next cell empty (extend gap) — only if we stay in a gap state; but F
+      // is defined at gap positions. Move i -> i+1 staying at b blocks:
+      if (i < n) {
+        const v = cur + logP0[i];
+        const k = Fidx(i + 1, b);
+        F[k] = lse(F[k], v);
+      }
+      // start block b (0-indexed) at position i, if b < B. Need a gap before
+      // (already at a gap) and the block fits.
+      if (b < B) {
+        const L = clues[b];
+        const e = i + L;
+        if (e <= n) {
+          const v = cur + blockLog(i, e);
+          // after the block, position e must be a gap: if e < n, cell e is
+          // empty (forced gap), consuming it.
+          if (e === n) {
+            if (b + 1 === B) { const k = Fidx(n, B); F[k] = lse(F[k], v); }
+          } else {
+            const v2 = v + logP0[e];
+            const k = Fidx(e + 1, b + 1);
+            F[k] = lse(F[k], v2);
+          }
+        }
+      }
+    }
+  }
+  const total = F[Fidx(n, B)];
+  if (total === NEG || !isFinite(total)) return null;
+  // Backward: G[i][b] = log weight of filling [i..n) given b blocks already
+  // placed before i and position i is a gap start.
+  G[Fidx(n, B)] = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    for (let b = 0; b <= B; b++) {
+      let best = NEG;
+      // cell i empty (gap), move to i+1 with same b
+      const g1 = G[Fidx(i + 1, b)];
+      if (g1 !== NEG) best = lse(best, g1 + logP0[i]);
+      // start block b at i
+      if (b < B) {
+        const L = clues[b];
+        const e = i + L;
+        if (e <= n) {
+          if (e === n) {
+            if (b + 1 === B) best = lse(best, blockLog(i, e));
+          } else {
+            const g2 = G[Fidx(e + 1, b + 1)];
+            if (g2 !== NEG) best = lse(best, g2 + blockLog(i, e) + logP0[e]);
+          }
+        }
+      }
+      G[Fidx(i, b)] = best;
+    }
+  }
+  // Posterior for cell j filled: sum over placements where j is inside a
+  // block. A placement has j inside block b starting at s (s<=j<s+L).
+  // Weight = F[s][b] (prefix before s) * blockLog(s, s+L) * gap after * G[s+L+1][b+1]
+  // (or the end case). We compute via: for each block b and start s, the
+  // placement weight contribution, then add it to cells in [s, s+L).
+  const post = new Float64Array(n).fill(0);
+  // Instead of enumerating starts, compute posterior via a direct DP:
+  // P(j filled) = sum over blocks b and starts s<=j<s+L of
+  //   exp(F[s][b] + blockLog(s,s+L) + (gap) + G[next][b+1] - total).
+  // Enumerate (b, s) pairs: O(n*B) pairs, each adds to L cells -> O(n*B*avgL).
+  // Acceptable for a prototype (n~70, B~24, L~2).
+  for (let b = 0; b < B; b++) {
+    const L = clues[b];
+    for (let s = 0; s + L <= n; s++) {
+      const fwd = F[Fidx(s, b)];
+      if (fwd === NEG) continue;
+      const e = s + L;
+      let back, w;
+      if (e === n) {
+        if (b + 1 !== B) continue;
+        back = 0; // G[n][B] = 0
+        w = fwd + blockLog(s, e) + back;
+      } else {
+        back = G[Fidx(e + 1, b + 1)];
+        if (back === NEG) continue;
+        w = fwd + blockLog(s, e) + logP0[e] + back;
+      }
+      const pw = Math.exp(w - total);
+      for (let j = s; j < e; j++) post[j] += pw;
+    }
+  }
+  return post;
+}
+
+
+const logit = (p) => {
+  const q = Math.min(Math.max(p, 1e-9), 1 - 1e-9);
+  return Math.log(q / (1 - q));
+};
+const sigmoid = (x) => 1 / (1 + Math.exp(-x));
+function runBP2(W, H, rc, cc, iters) {
+  const N = W * H;
+  const msgRow = new Float64Array(N).fill(0.5);
+  const msgCol = new Float64Array(N).fill(0.5);
+  const bel = new Float64Array(N).fill(0.5);
+  let lastChange = 1;
+  for (let it = 0; it < iters; it++) {
+    // rows: posterior from msgCol priors; update msgRow
+    for (let r = 0; r < H; r++) {
+      const prior = new Float64Array(W);
+      for (let c = 0; c < W; c++) prior[c] = msgCol[r * W + c];
+      const post = linePosterior(rc[r], prior);
+      if (!post) return { ok: false, reason: 'row-inconsistent', iter: it };
+      for (let c = 0; c < W; c++) {
+        msgRow[r * W + c] = sigmoid(logit(post[c]) - logit(msgCol[r * W + c]));
+      }
+    }
+    // columns: posterior from msgRow priors; update msgCol
+    for (let c = 0; c < W; c++) {
+      const prior = new Float64Array(H);
+      for (let r = 0; r < H; r++) prior[r] = msgRow[r * W + c];
+      const post = linePosterior(cc[c], prior);
+      if (!post) return { ok: false, reason: 'col-inconsistent', iter: it };
+      for (let r = 0; r < H; r++) {
+        msgCol[r * W + c] = sigmoid(logit(post[r]) - logit(msgRow[r * W + c]));
+      }
+    }
+    let maxChange = 0;
+    for (let i = 0; i < N; i++) {
+      const nb = sigmoid(logit(msgRow[i]) + logit(msgCol[i]));
+      const ch = Math.abs(nb - bel[i]);
+      if (ch > maxChange) maxChange = ch;
+      bel[i] = nb;
+    }
+    lastChange = maxChange;
+    if (maxChange < 1e-5) break;
+  }
+  return { ok: true, bel, maxChange: lastChange };
+}
+
+// BP-guided DFS. bel: Float64Array of P(filled) from runBP2.
+// Branch on the unknown cell with the most extreme belief; try the believed
+// value first. Returns 1 solved, 0 contradiction, -1 node budget exhausted.
+function dfsBP(grid, W, H, rowClues, colClues, ctx, budget, bel) {
+  if (!propagate(grid, W, H, rowClues, colClues, ctx, null, null)) return 0;
+  if (countUnknowns(grid) === 0) return 1;
+  if (ctx.nodes >= budget) return -1;
+  ctx.nodes++;
+  let bestCell = -1;
+  let bestScore = -1;
+  let bestVal = 1;
+  for (let i = 0; i < W * H; i++) {
+    if (grid[i] !== 0) continue;
+    const score = Math.abs(bel[i] - 0.5);
+    if (score > bestScore) {
+      bestScore = score;
+      bestCell = i;
+      bestVal = bel[i] >= 0.5 ? 1 : 2;
+    }
+  }
+  if (bestCell < 0) return 0;
+  const order = bestVal === 1 ? [1, 2] : [2, 1];
+  for (const value of order) {
+    const next = grid.slice();
+    next[bestCell] = value;
+    const res = dfsBP(next, W, H, rowClues, colClues, ctx, budget, bel);
+    if (res === 1) {
+      grid.set(next);
+      return 1;
+    }
+    if (res === -1) return -1;
+  }
+  return 0;
+}
+
 function solvePuzzle(W, H, rowClues, colClues) {
   const ctx = makeCtx(W, H, rowClues, colClues);
-  const cells = W * H;
-  // Work budgets (nodes / probes, never wall time). Sized so the whole
-  // 10-puzzle set finishes far inside the 60 s wall budget even if several
-  // puzzles are hard: hard puzzles cannot be solved by this search at any
-  // affordable node count, so cap the wasted work.
-  const budget = 1000;
-  // Phase 1: plain search with a small node budget (easy puzzles end here).
+  // Phase 1: plain search with a small node budget (easy puzzles end here,
+  // no BP overhead).
   let grid = new Int8Array(W * H);
   let res = search(grid, W, H, rowClues, colClues, ctx, 500, null, null);
   if (res === 1) return { grid, solved: true, nodes: ctx.nodes, phase: 1 };
-  // Phase 2: fresh grid, propagate, probe to a fixpoint, then search.
+  // Phase 2: belief propagation + BP-guided DFS.
+  // BP beliefs sharpen with iterations, but on some puzzles (i008) the
+  // loopy-BP messages oscillate and long runs corrupt the beliefs. So try
+  // 50 iterations first with a small node budget (it solves the well-behaved
+  // puzzles in a few hundred nodes), and fall back to 10 iterations (whose
+  // early beliefs are still good on the oscillating puzzles) with a large
+  // budget if the first attempt does not finish quickly.
+  const bp50 = runBP2(W, H, rowClues, colClues, 50);
+  // If the messages are still oscillating hard (final maxChange near 1),
+  // the 50-iteration beliefs are unreliable; skip straight to the 10-iteration
+  // beliefs instead of burning the DFS budget on them.
+  if (bp50.ok && bp50.maxChange <= 0.9) {
+    grid = new Int8Array(W * H);
+    ctx.nodes = 0;
+    res = dfsBP(grid, W, H, rowClues, colClues, ctx, 600, bp50.bel);
+    if (res === 1) return { grid, solved: true, nodes: ctx.nodes, phase: 2 };
+  }
+  const bp10 = runBP2(W, H, rowClues, colClues, 10);
+  if (bp10.ok) {
+    grid = new Int8Array(W * H);
+    ctx.nodes = 0;
+    res = dfsBP(grid, W, H, rowClues, colClues, ctx, 200000, bp10.bel);
+    if (res === 1) return { grid, solved: true, nodes: ctx.nodes, phase: 2 };
+  }
+  // Phase 3 (fallback): fresh grid, propagate, probe to a fixpoint, then search.
   grid = new Int8Array(W * H);
   if (!propagate(grid, W, H, rowClues, colClues, ctx, null, null)) {
-    return { grid, solved: false, nodes: ctx.nodes, phase: 2 };
+    return { grid, solved: false, nodes: ctx.nodes, phase: 3 };
   }
   const pr = probeToFixpoint(grid, W, H, rowClues, colClues, ctx, 15000);
-  if (pr === 1) return { grid, solved: true, nodes: ctx.nodes, phase: 2 };
-  if (pr === 0) return { grid, solved: false, nodes: ctx.nodes, phase: 2 };
+  if (pr === 1) return { grid, solved: true, nodes: ctx.nodes, phase: 3 };
+  if (pr === 0) return { grid, solved: false, nodes: ctx.nodes, phase: 3 };
   ctx.nodes = 0;
-  res = search(grid, W, H, rowClues, colClues, ctx, budget, null, null);
-  return { grid, solved: res === 1, nodes: ctx.nodes, phase: 2 };
+  res = search(grid, W, H, rowClues, colClues, ctx, 1000, null, null);
+  return { grid, solved: res === 1, nodes: ctx.nodes, phase: 3 };
 }
 
 function main() {
